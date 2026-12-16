@@ -116,12 +116,16 @@ class PlanningAgent(Agent):
         attempts = []
         plan, bound, meta = None, None, {}
         for attempt in range(1, MAX_MODEL_ATTEMPTS + 1):
-            plan, meta = self.rt.model_plan(evidence, feedback=feedback)
-            self.rt.record_model(plan, meta, evidence)
-            if plan is None:
-                attempts.append({"attempt": attempt, "ok": False, "bound_ok": False, "error": meta.get("error")})
-                bound = None
+            answer, answer_meta = self.rt.model_plan(evidence, feedback=feedback)
+            self.rt.record_model(answer, answer_meta, evidence)
+            if answer is None:
+                attempts.append({"attempt": attempt, "ok": False, "bound_ok": False, "error": answer_meta.get("error")})
+                if plan is None:
+                    meta = answer_meta          # nothing usable yet: show this error on the branch
+                else:
+                    self.decide(f"Retry {attempt} failed ({answer_meta.get('error')}); keeping the previous model plan.")
                 break
+            plan, meta = answer, answer_meta
             check = verifier.check(plan, record=True)
             bound = bind(plan, evidence)
             bound_check = verifier.check(bound, record=True) if bound and bound["steps"] else None

@@ -1,9 +1,11 @@
 """Checks for the agent layer: SLA rules, the autopilot hand-offs, LLM retries, trust and escalation."""
 from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -20,12 +22,17 @@ FAKE_RUNNER = """#!{python}
 # mode "values": right actions and order, but always a no-op transition (desired = current value).
 # mode "extra": also proposes repairs that are not needed, until feedback names them as UNNECESSARY
 # (the failure seen with the real model).
+# mode "extra_then_error": like "extra", but the retry fails the way Groq did (no JSON produced).
 import json, sys
 for line in sys.stdin:
     request = json.loads(line)
     payload = json.loads(request["evidence"])
     with open({log!r}, "a") as log:
         log.write(json.dumps({{"feedback": "previous_attempt" in payload}}) + "\\n")
+    if {mode!r} == "extra_then_error" and "previous_attempt" in payload:
+        print(json.dumps({{"content": None, "promptTokens": None, "instructionTokens": None, "returnedTokens": None,
+                          "generationMs": None, "error": "Groq HTTP 400: json_validate_failed", "provider": "Fake LLM"}}))
+        continue
     steps = []
     named = {{item["action"] for item in payload.get("previous_attempt", {{}}).get("problems", [])
              if item["code"] == "UNNECESSARY"}}
@@ -34,7 +41,7 @@ for line in sys.stdin:
         if row["probe"] not in payload["catalogue"] or not data:
             continue
         needed = data["observed"] != data["baseline"]
-        extra = {mode!r} == "extra" and row["probe"] not in named
+        extra = {mode!r}.startswith("extra") and row["probe"] not in named
         if needed or extra:
             desired = data["observed"] if {mode!r} == "values" else data["baseline"]
             steps.append({{"id": row["probe"], "action": row["probe"], "target": data["target"],
@@ -187,6 +194,19 @@ class AgentFlow(unittest.TestCase):
         self.assertIn("UNNECESSARY", attempts[0]["bound_codes"])
         self.assertEqual((branches["direct"]["status"], branches["bound"]["status"]), ("verified", "verified"))
 
+    def test_failed_retry_keeps_the_previous_model_plan(self):
+        runtime = self.make_runtime(self.fake_runner("extra_then_error"))
+        self.command("autopilot", runtime, scenario="lock_guard", routing="compare_all")
+        self.assertEqual(len(self.model_calls()), 2)
+        branches = {row["id"]: row for row in self.incident(runtime)["branches"]}
+        self.assertEqual(branches["direct"]["status"], "rejected")      # shows the first plan, not "unavailable"
+        self.assertEqual(branches["bound"]["status"], "rejected")
+        attempts = branches["direct"]["provenance"]["attempts"]
+        self.assertEqual(attempts[-1]["error"], "Groq HTTP 400: json_validate_failed")
+        decisions = [row["detail"]["summary"] for row in self.events("agent_decision", runtime)]
+        self.assertTrue(any("keeping the previous model plan" in text for text in decisions))
+        self.assertEqual(self.incident(runtime)["recommendation"], "reference")
+
     def test_execution_feeds_trust_and_memory_reuse(self):
         self.command("autopilot", scenario="guard")
         receipt = self.approve_and_execute()
@@ -232,6 +252,73 @@ class AgentFlow(unittest.TestCase):
             time.sleep(.1)
         self.assertEqual(json.loads(self.runtime.view)["incident"]["status"], "awaiting approval")
         self.assertEqual(len(json.loads(self.runtime.view)["agents"]), 8)
+
+
+class GroqRunner(unittest.TestCase):
+    """groq_runner.py against a local fake Groq server: no internet and no real key."""
+
+    def setUp(self):
+        self.requests = []
+        self.replies = []
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                test.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                status, body = test.replies.pop(0)
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def run_runner(self, model, **env):
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GROQ_")}
+        environment.update(GROQ_API_KEY="test-key", GROQ_MODEL=model,
+                           GROQ_BASE_URL=f"http://127.0.0.1:{self.server.server_port}/openai/v1", **env)
+        line = json.dumps({"instructions": "Return only JSON.", "evidence": "{}", "maxTokens": 720}) + "\n"
+        done = subprocess.run([sys.executable, str(Path(__file__).with_name("groq_runner.py"))], input=line,
+                              text=True, capture_output=True, timeout=20, env=environment, check=True)
+        return json.loads(done.stdout)
+
+    OK = (200, {"choices": [{"message": {"content": '{"steps": []}'}}], "usage": {"prompt_tokens": 9, "completion_tokens": 4}})
+    EMPTY = (400, {"error": {"message": "Failed to validate JSON.", "code": "json_validate_failed", "failed_generation": ""}})
+
+    def test_reasoning_model_settings(self):
+        self.replies.append(self.OK)
+        reply = self.run_runner("openai/gpt-oss-120b")
+        self.assertIsNone(reply["error"])
+        body = self.requests[0]
+        self.assertEqual((body["max_completion_tokens"], body["reasoning_effort"], body["include_reasoning"]),
+                         (2048, "low", False))
+        self.assertNotIn("max_tokens", body)
+
+    def test_other_models_get_no_reasoning_settings(self):
+        self.replies.append(self.OK)
+        self.run_runner("llama-3.3-70b-versatile", GROQ_MAX_TOKENS="1024")
+        body = self.requests[0]
+        self.assertNotIn("reasoning_effort", body)
+        self.assertEqual(body["max_completion_tokens"], 1024)
+
+    def test_empty_generation_is_retried_with_a_bigger_budget(self):
+        self.replies.extend([self.EMPTY, self.OK])
+        reply = self.run_runner("openai/gpt-oss-120b")
+        self.assertIsNone(reply["error"])
+        self.assertEqual([body["max_completion_tokens"] for body in self.requests], [2048, 4096])
+
+    def test_repeated_empty_generation_reports_the_error(self):
+        self.replies.extend([self.EMPTY, self.EMPTY])
+        reply = self.run_runner("openai/gpt-oss-120b")
+        self.assertIn("json_validate_failed", reply["error"])
+        self.assertIsNone(reply["content"])
 
 
 if __name__ == "__main__":
