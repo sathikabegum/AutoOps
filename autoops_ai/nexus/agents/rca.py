@@ -25,8 +25,9 @@ class RCAAgent(Agent):
                     or time.monotonic() >= deadline or self.rt.stop.is_set()):
                 break
             choice = diagnosis["probes"][0]
-            self.decide(f"Next probe: {choice['label']}. It splits {choice['split']} of the remaining "
-                        f"{diagnosis['count']} hypotheses at cost {choice['cost']}.", probe=choice["id"])
+            why = (f"it separates {choice['split']} of the {diagnosis['count']} remaining hypotheses"
+                   if choice["split"] else "a repair needs this binding evidence before it can be planned")
+            self.decide(f"Next probe: {choice['label']} (cost {choice['cost']}), because {why}.", probe=choice["id"])
             self.rt.do_probe({"probe": choice["id"]})
         incident["status"] = "abstained"
         self.rt.event("abstained", "The evidence does not support a single safe repair")

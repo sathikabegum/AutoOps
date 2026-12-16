@@ -14,6 +14,12 @@ class VerifierAgent(Agent):
         incident, _evidence, scenario, observed, started = self.rt.begin_sandbox()
         specs = list(candidates) + [("observe", "Observation", None, {"provider": "No intervention", "tokens": 0})]
         self.rt.run_sandbox(incident, specs, scenario, observed, started)
+        checked = [row for row in incident["branches"] if row["compilation"]]
+        accepted = sum(row["compilation"]["ok"] for row in checked)
+        self.rt.stage("compile", "done" if accepted else "blocked",
+                      f"OpsForge accepted {accepted} of {len(checked)} candidate plan(s).", agent=self.name,
+                      tools=["OpsForge", "TopologicalSorter"])
+        self.rt.stage("policy", "done" if accepted else "blocked", "local-repair/1", agent=self.name)
         key = incident["recommendation"]
         if key:
             branch = next(row for row in incident["branches"] if row["id"] == key)

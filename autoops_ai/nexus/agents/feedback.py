@@ -13,6 +13,7 @@ class FeedbackAgent(Agent):
         if not key:
             return None
         trust = self.rt.journal.record_trust(key, outcome["passed"])
-        self.rt.event("trust_updated", f"Trust for {key}: {trust['successes']}/{trust['uses']}", trust=trust)
-        self.tell("planning", f"{key} has worked {trust['successes']} of {trust['uses']} time(s).", trust=trust)
+        label = key.replace(",", ", ")
+        self.rt.event("trust_updated", f"Trust for {label}: {trust['successes']}/{trust['uses']}", trust=trust)
+        self.tell("planning", f"{label} has worked {trust['successes']} of {trust['uses']} time(s).", trust=trust)
         return trust
