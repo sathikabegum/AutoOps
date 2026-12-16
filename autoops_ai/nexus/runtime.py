@@ -384,11 +384,16 @@ class Runtime:
         began = time.monotonic()
         if self.mode != "local":
             return None, {"provider": None, "error": "Offline mode. Live model inference was skipped."}
-        request = {"instructions": (
+        instructions = (
             'Return only JSON {"steps": [...]}. Each step has id, action, target, expected, desired, rollback, evidence '
             '(array of cited observation IDs), depends_on (array of step IDs). Use only the supplied catalogue and '
             "observable evidence, with rollback equal to expected and values as integers. Use empty steps when uncertain."
-        ), "evidence": canonical({"evidence": evidence, "catalogue": TARGETS,
+        )
+        if feedback:
+            # Only retries get this sentence, so a first proposal is requested exactly as before.
+            instructions += (" Your previous plan was rejected by the verifier. Fix every item in "
+                             "previous_attempt.problems; remove any step whose code is UNNECESSARY.")
+        request = {"instructions": instructions, "evidence": canonical({"evidence": evidence, "catalogue": TARGETS,
                                   "requirements": "Database guard removal requires a writable, unlocked writer.",
                                   **({"previous_attempt": feedback} if feedback else {})}),
                    "maxTokens": 720}

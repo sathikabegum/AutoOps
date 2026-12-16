@@ -17,8 +17,9 @@ from .server import handler
 FAKE_RUNNER = """#!{python}
 # Test stand-in for the Groq runner. It builds a plan from the probe evidence it receives.
 # mode "order": wrong order until it gets verifier feedback, then the right order.
-# mode "values": right actions and order, but always a no-op transition (desired = current value),
-# the failure seen with the real model.
+# mode "values": right actions and order, but always a no-op transition (desired = current value).
+# mode "extra": also proposes repairs that are not needed, until feedback names them as UNNECESSARY
+# (the failure seen with the real model).
 import json, sys
 for line in sys.stdin:
     request = json.loads(line)
@@ -26,9 +27,15 @@ for line in sys.stdin:
     with open({log!r}, "a") as log:
         log.write(json.dumps({{"feedback": "previous_attempt" in payload}}) + "\\n")
     steps = []
+    named = {{item["action"] for item in payload.get("previous_attempt", {{}}).get("problems", [])
+             if item["code"] == "UNNECESSARY"}}
     for row in payload["evidence"]:
         data = row["data"]
-        if row["probe"] in payload["catalogue"] and data and data["observed"] != data["baseline"]:
+        if row["probe"] not in payload["catalogue"] or not data:
+            continue
+        needed = data["observed"] != data["baseline"]
+        extra = {mode!r} == "extra" and row["probe"] not in named
+        if needed or extra:
             desired = data["observed"] if {mode!r} == "values" else data["baseline"]
             steps.append({{"id": row["probe"], "action": row["probe"], "target": data["target"],
                           "expected": data["observed"], "desired": desired, "rollback": data["observed"],
@@ -140,7 +147,7 @@ class AgentFlow(unittest.TestCase):
         self.assertEqual([call["feedback"] for call in self.model_calls()], [False, True])
         rejection = self.messages("verifier", "planning", runtime)
         self.assertEqual(len(rejection), 1)
-        self.assertIn("ORDER", rejection[0]["codes"])
+        self.assertIn("ORDER", {row["code"] for row in rejection[0]["problems"]})
         branches = {row["id"]: row for row in self.incident(runtime)["branches"]}
         self.assertEqual(set(branches), {"reference", "direct", "bound", "grounded", "observe"})
         self.assertEqual(branches["direct"]["status"], "verified")
@@ -164,6 +171,21 @@ class AgentFlow(unittest.TestCase):
         self.assertEqual(summary["recommendation"], "reference")   # tie on mutations: no-inference rule wins
         decisions = [row["detail"]["summary"] for row in self.events("agent_decision", runtime)]
         self.assertTrue(any("Evidence binding filled the values" in text for text in decisions))
+
+    def test_feedback_names_the_unnecessary_step(self):
+        runtime = self.make_runtime(self.fake_runner("extra"))
+        self.command("autopilot", runtime, scenario="lock_guard", routing="compare_all")
+        self.assertEqual(len(self.model_calls()), 2)
+        rejection = self.messages("verifier", "planning", runtime)
+        self.assertEqual(len(rejection), 1)
+        unnecessary = {row["action"] for row in rejection[0]["problems"] if row["code"] == "UNNECESSARY"}
+        self.assertEqual(unnecessary, {"enable_writes"})
+        self.assertIn("enable_writes: UNNECESSARY", rejection[0]["summary"])
+        branches = {row["id"]: row for row in self.incident(runtime)["branches"]}
+        attempts = branches["direct"]["provenance"]["attempts"]
+        self.assertEqual([(row["ok"], row["bound_ok"]) for row in attempts], [(False, False), (True, True)])
+        self.assertIn("UNNECESSARY", attempts[0]["bound_codes"])
+        self.assertEqual((branches["direct"]["status"], branches["bound"]["status"]), ("verified", "verified"))
 
     def test_execution_feeds_trust_and_memory_reuse(self):
         self.command("autopilot", scenario="guard")

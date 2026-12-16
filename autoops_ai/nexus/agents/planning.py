@@ -23,6 +23,14 @@ def profile(plan):
     return ",".join(sorted(step["action"] for step in (plan or {}).get("steps", [])))
 
 
+def problems(check, plan):
+    """Compiler diagnostics with the step's capability named, so the model knows what to change."""
+    steps = plan.get("steps") if isinstance(plan, dict) and isinstance(plan.get("steps"), list) else []
+    actions = {step.get("id"): step.get("action") for step in steps if isinstance(step, dict)}
+    return [{"step": row["step"], "action": actions.get(row["step"]), "code": row["code"], "message": row["message"]}
+            for row in check["diagnostics"]]
+
+
 def bind(plan, evidence):
     """Keep the model's choice and order of capabilities; take every value from observed evidence."""
     if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list):
@@ -129,9 +137,10 @@ class PlanningAgent(Agent):
                                 codes=codes, attempt=attempt)
                 break
             if attempt < MAX_MODEL_ATTEMPTS:
-                verifier.tell("planning", f"Model plan rejected ({', '.join(codes)}); bound version rejected "
-                                          f"({', '.join(bound_codes)}). Send a corrected plan.",
-                              codes=codes, bound_codes=bound_codes, attempt=attempt)
-                feedback = {"rejected_plan": plan,
-                            "diagnostics": [{"code": row["code"], "message": row["message"]} for row in check["diagnostics"]]}
+                found = problems(check, plan) + (problems(bound_check, bound) if bound_check else [])
+                unique = list({(row["action"], row["code"]): row for row in found}.values())
+                listed = "; ".join(f"{row['action'] or row['step'] or 'plan'}: {row['code']}" for row in unique)
+                verifier.tell("planning", f"Model plan rejected. Problems: {listed}. Send a corrected plan.",
+                              problems=unique, attempt=attempt)
+                feedback = {"rejected_plan": plan, "problems": unique}
         return plan, bound, dict(meta, attempts=attempts)
