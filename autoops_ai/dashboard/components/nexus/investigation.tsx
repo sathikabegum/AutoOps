@@ -5,7 +5,7 @@ import { LuActivity, LuArrowRight, LuCircleCheck, LuDatabase, LuEye, LuFlaskConi
   LuListChecks, LuPlay, LuRadio, LuRotateCcw, LuScanLine, LuShuffle, LuSquare, LuWorkflow } from "react-icons/lu";
 import { Heading } from "./Nexus";
 import { Badge, Empty, Events, formatTime, JsonView, ms, NextAction, Oracle, PanelTitle, pretty, Status } from "./ui";
-import type { Command, Plan, State } from "./types";
+import type { Command, Plan, Sla, State } from "./types";
 import Topology from "./Topology";
 import TelemetryChart from "./TelemetryChart";
 
@@ -44,7 +44,11 @@ export function Chaos({ state, command, locked, go, initialScenario = "" }: Base
   const fault = options.some(row => row.id === selected) ? selected : options[0]?.id;
   const incident = state.incident;
   const running = Boolean(incident && !["recovered", "reset"].includes(incident.status));
+  const [routing, setRouting] = useState<"rules_first" | "compare_all">("rules_first");
   const launch = (scenario: string) => command("start", { scenario, target: segment, compound });
+  const autopilot = async (scenario: string) => {
+    if (await command("autopilot", { scenario, target: segment, compound, routing })) go("observatory");
+  };
   const chosen = options.find(row => row.id === fault);
   return <>
     <Heading title={state.challenge ? "Judge Challenge" : "Chaos Laboratory"} description="Apply a controlled fault to a real, disposable local workload.">
@@ -81,8 +85,14 @@ export function Chaos({ state, command, locked, go, initialScenario = "" }: Base
             <div><strong>{chosen.title}</strong><Badge tone="neutral">{chosen.target === "alert" ? "Recorded alert fixture" : "Live local fixture"}</Badge></div>
             <p>{scenarioNotes[chosen.id]?.[0]}</p><small>{scenarioNotes[chosen.id]?.[1]}</small>
           </div>}
+          <fieldset><legend>Agent planning</legend><div className="nx-segment">
+            <button aria-pressed={routing === "rules_first"} onClick={() => setRouting("rules_first")}>Rules first</button>
+            <button aria-pressed={routing === "compare_all"} onClick={() => setRouting("compare_all")}>Compare all planners</button>
+          </div><small className="nx-quiet">{routing === "rules_first" ? "The LLM is asked only when memory and the runbook have no admissible plan."
+            : "Memory, runbook, LLM and evidence planner all go to the sandbox."}</small></fieldset>
           <div className="nx-actions">
-            <button className="nx-button nx-primary" disabled={!fault || running || locked || state.stopped} onClick={() => fault && launch(fault)}><LuPlay /> Start experiment</button>
+            <button className="nx-button nx-primary" disabled={!fault || running || locked || state.stopped} onClick={() => fault && autopilot(fault)}><LuWorkflow /> Run with agents</button>
+            <button className="nx-button" disabled={!fault || running || locked || state.stopped} onClick={() => fault && launch(fault)}><LuPlay /> Start experiment</button>
             <button className="nx-button" disabled={!options.length || running || locked || state.stopped} onClick={() => launch("random")}><LuShuffle /> Random challenge</button>
             <button className="nx-button" disabled={!running || locked || state.stopped} onClick={() => command("stop")}><LuSquare /> Stop experiment</button>
           </div>
@@ -94,7 +104,7 @@ export function Chaos({ state, command, locked, go, initialScenario = "" }: Base
           <button aria-pressed={monitorView === "topology"} onClick={() => setMonitorView("topology")}>Service topology</button>
         </div>
         {monitorView === "checks" ? <section className="nx-panel">
-          <PanelTitle title="Live Fault Status" icon={<LuRadio />}><Status status={incident?.status ?? "healthy"} /></PanelTitle>
+          <PanelTitle title="Live Fault Status" icon={<LuRadio />}>{incident?.sla && !["recovered", "reset"].includes(incident.status) && <SlaBadge sla={incident.sla} />}<Status status={incident?.status ?? "healthy"} /></PanelTitle>
           <div className="nx-panel-body">
             {incident && <div key={incident.id} className="nx-key-value nx-arrived"><span>{incident.id}</span><strong>{state.challenge ? "Challenge fixture" : state.scenarios.find(row => row.id === incident.fault)?.title}</strong></div>}
             <Oracle sample={state.sample} />
@@ -238,14 +248,34 @@ export function Intelligence({ state, command, locked, go, rebind }: BaseProps &
   </>;
 }
 
+export function SlaBadge({ sla }: { sla: Sla }) {
+  const tone = sla.overdue ? "red" : sla.level <= 1 ? "amber" : "neutral";
+  // age_seconds is refreshed by the SLA agent on every telemetry tick, so render stays pure.
+  const left = sla.deadline_seconds ? Math.max(0, Math.round((sla.deadline_seconds - sla.age_seconds) / 60)) : null;
+  return <Badge tone={tone} dot>{sla.priority}{left !== null ? ` · ${sla.overdue ? "overdue" : `${left} min left`}` : ""}</Badge>;
+}
+
+type AgentNote = { sender?: string; to?: string; agent?: string; summary: string };
+
 export function Observatory({ state, go }: { state: State; go: (id: string) => void }) {
   const [selected, setSelected] = useState("monitor");
   const incident = state.incident;
   const stage = incident?.stages[selected];
+  const owner = state.agents?.find(agent => agent.stages.includes(selected));
+  const notes = (incident?.events ?? []).filter(row => row.kind === "agent_message" || row.kind === "agent_decision").slice(-12).reverse();
   return <>
-    <Heading title="Agent Observatory" description="Inspect the deterministic workflow and any explicitly recorded model calls.">
+    <Heading title="Agent Observatory" description="Seven agents and the human operator, each owning part of the workflow.">
+      {incident?.sla && !["recovered", "reset"].includes(incident.status) && <SlaBadge sla={incident.sla} />}
       <button className="nx-button" onClick={() => go("incident")}><LuScanLine /> Incident evidence</button>
     </Heading>
+    {state.agents?.length ? <section className="nx-panel"><PanelTitle title="Agents" subtitle="Who owns which stage" icon={<LuWorkflow />} />
+      <div className="nx-panel-body nx-agent-grid">{state.agents.map(agent => {
+        const statuses = agent.stages.map(key => incident?.stages[key]?.status).filter(Boolean) as string[];
+        const status = statuses.includes("blocked") ? "blocked" : statuses.includes("running") ? "running"
+          : statuses.length && statuses.every(value => value === "done") ? "done" : statuses.length ? "waiting" : "idle";
+        return <div key={agent.id} className="nx-agent-card"><div><strong>{agent.title}</strong><Status status={status} /></div>
+          <small>{agent.role}</small></div>;
+      })}</div></section> : null}
     <div className="nx-observatory-layout">
       <section className="nx-panel"><PanelTitle title="Processing Workflow" subtitle="Stage state is driven by runtime events" icon={<LuWorkflow />} />
         <ol className="nx-observatory-list" aria-label="Ordered workflow stages">{state.pipeline.map(([id, title], index) => {
@@ -265,7 +295,7 @@ export function Observatory({ state, go }: { state: State; go: (id: string) => v
       </section>
       <div className="nx-work-stack">
       <section className="nx-panel"><PanelTitle title={state.pipeline.find(([id]) => id === selected)?.[1] ?? selected} icon={<LuRadio />}
-        subtitle={stage?.provider ?? "Deterministic component"} />
+        subtitle={[owner?.title, stage?.provider ?? "Deterministic component"].filter(Boolean).join(" · ")} />
         <div className="nx-panel-body">
           <p>{stage?.summary ?? (selected === "monitor" ? "The probe runner samples the local workload." : "Waiting for this stage to be reached.")}</p>
           <dl className="nx-detail-list"><dt>Duration</dt><dd>{ms(stage?.duration_ms)}</dd><dt>Tool calls</dt><dd>{stage?.tools?.join(", ") || "—"}</dd>
@@ -273,6 +303,12 @@ export function Observatory({ state, go }: { state: State; go: (id: string) => v
             <dt>Model output tokens</dt><dd>{stage?.tokens ?? "—"}</dd></dl>
         </div>
       </section>
+      {notes.length ? <section className="nx-panel"><PanelTitle title="Agent Messages" subtitle="Hand-offs and decisions, newest first" icon={<LuArrowRight />} />
+        <ol className="nx-panel-body nx-agent-messages">{notes.map(row => {
+          const note = row.detail as AgentNote;
+          return <li key={row.sequence}><span className="nx-agent-route">{row.kind === "agent_message" ? `${note.sender} → ${note.to}` : `${note.agent} decided`}</span>
+            <span>{note.summary}</span><time>{formatTime(row.at)}</time></li>;
+        })}</ol></section> : null}
       {incident?.events.length ? <details className="nx-panel nx-fold" open><summary>Recent workflow events <LuChevronDown /></summary>
         <Events rows={incident.events.slice(-6).reverse()} />
       </details> : null}

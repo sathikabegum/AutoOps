@@ -708,3 +708,15 @@ button.nx-event:hover, .nx-event[aria-current="true"] { background: var(--nx-hov
 .nx-graph.is-portrait .nx-node { width: min(39%, 143px); gap: 5px; }
 .nx-graph.is-portrait .nx-node strong { font-size: 10px; white-space: normal; overflow-wrap: anywhere; }
 .nx-graph.is-portrait .nx-node small { font-size: 8px; }
+
+/* Agent layer */
+.nx-agent-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+.nx-agent-card { border: 1px solid var(--nx-line); border-radius: 10px; padding: 10px 12px; display: grid; gap: 6px; }
+.nx-agent-card > div { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.nx-agent-card small { opacity: .75; line-height: 1.4; }
+.nx-agent-messages { list-style: none; margin: 0; display: grid; gap: 8px; }
+.nx-agent-messages li { display: grid; grid-template-columns: minmax(130px, auto) 1fr auto; gap: 10px; align-items: baseline; }
+.nx-agent-route { font-weight: 600; white-space: nowrap; }
+.nx-agent-messages li > span:not(.nx-agent-route) { overflow-wrap: anywhere; }
+.nx-agent-messages time { opacity: .6; font-size: .85em; }
+@media (max-width: 640px) { .nx-agent-messages li { grid-template-columns: 1fr; gap: 2px; } }

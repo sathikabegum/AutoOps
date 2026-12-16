@@ -40,7 +40,7 @@ export type Certificate = {
   outcome: Outcome; approval: Approval; evidence: Evidence[];
 };
 export type Stage = {
-  status: string; summary: string; duration_ms?: number | null; provider?: string;
+  status: string; summary: string; duration_ms?: number | null; provider?: string; agent?: string;
   tools?: string[]; inputs?: string[]; outputs?: string[]; tokens?: number;
 };
 export type Incident = {
@@ -53,8 +53,15 @@ export type Incident = {
   } | null;
   branches: Branch[]; compilation: Compilation | null; recommendation: string | null; approval: Approval | null;
   certificate: Certificate | null; fingerprint: string | null; probes: number;
+  opened_at?: number; sla: Sla | null;
   lookup: { source: string | null; plan: Plan | null; hits: { source: string; overlap: number; union: number; compatible: boolean; reason: string }[] } | null;
 };
+export type Sla = {
+  priority: string; level: number; affected: string[]; deadline_seconds: number | null; deadline_at: number | null;
+  approval_seconds: number; age_seconds: number; overdue: boolean; escalated: boolean; reason: string;
+};
+export type Agent = { id: string; title: string; role: string; stages: string[] };
+export type Trust = { profile: string; uses: number; successes: number; score: number | null };
 export type Service = { id: string; name: string; kind: string };
 export type History = { id: string; at: number; status: string; scenario: string | null; events: number; verified: boolean; recovery_ms: number | null };
 export type State = {
@@ -64,6 +71,7 @@ export type State = {
   catalogue: { action: string; label: string; effect: string; target: string; segment: string }[];
   busy: string | null; error: string | null; stopped: boolean; history: History[];
   memory: { incident: string; actions: string[]; at: number; certificate_hash: string; evidence: Evidence[] }[];
+  agents: Agent[]; trust: Trust[];
   policy: string; capabilities: string;
 };
 export type Replay = { id: string; events: EventRow[]; integrity: boolean; certificate: Certificate | null; certificate_integrity: boolean | null };

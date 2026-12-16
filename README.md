@@ -25,6 +25,33 @@ npm --prefix autoops_ai/dashboard ci
 
 Open **[http://127.0.0.1:3001/nexus](http://127.0.0.1:3001/nexus)**. The default lab runs offline after installation. See [Windows PowerShell](#windows-powershell) for Windows setup.
 
+## Agentic extension (branch `agentic-nexus`)
+
+This branch adds an agent layer on top of Nexus for Phase II. It does not change the frozen paper experiments; `python3 -B -m autoops_ai.nexus.evaluate` gives the same outcomes as `main`.
+
+| Agent | Job |
+| --- | --- |
+| Monitoring | Runs real functional checks and opens an incident |
+| RCA | Picks the most informative read-only probe, repeats, abstains if unsure |
+| SLA | Sets priority P0–P4, deadline and approval window; escalates when overdue |
+| Planning | Memory → runbook → LLM → evidence planner; retries the LLM with Verifier feedback |
+| Verifier | OpsForge checks and sandbox runs; sends rejected plans back to Planning |
+| Execution | Runs the one approved plan live, verifies twice, rolls back on failure |
+| Feedback | Keeps a trust score per repair profile |
+
+In **Chaos Laboratory**, choose a fault and **Run with agents**. *Rules first* calls the LLM only when no rule-based plan is admissible. *Compare all planners* sends every planner to the sandbox. Agent hand-offs and decisions appear in **Agent Observatory**. A human still approves every live repair.
+
+To use Groq as the LLM planner:
+
+```sh
+chmod +x autoops_ai/nexus/groq_runner.py
+export GROQ_API_KEY=...            # never commit it
+export GROQ_MODEL=openai/gpt-oss-120b
+NEXUS_MODEL_RUNNER="$PWD/autoops_ai/nexus/groq_runner.py" ./autoops_ai/nexus.sh
+```
+
+Tests: `python3 -B -m unittest autoops_ai.nexus.test_nexus autoops_ai.nexus.test_agents`
+
 ## Screenshots
 
 | Mission Control · Ivory & Espresso | Mission Control · Nexus Dark |
