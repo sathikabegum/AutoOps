@@ -34,10 +34,12 @@ This branch adds an agent layer on top of Nexus for Phase II. It does not change
 | Monitoring | Runs real functional checks and opens an incident |
 | RCA | Picks the most informative read-only probe, repeats, abstains if unsure |
 | SLA | Sets priority P0–P4, deadline and approval window; escalates when overdue |
-| Planning | Memory → runbook → LLM → evidence planner; retries the LLM with Verifier feedback |
+| Planning | Memory → runbook → LLM → evidence planner; binds LLM plans to observed values; retries with Verifier feedback |
 | Verifier | OpsForge checks and sandbox runs; sends rejected plans back to Planning |
 | Execution | Runs the one approved plan live, verifies twice, rolls back on failure |
 | Feedback | Keeps a trust score per repair profile |
+
+**Evidence binding.** The LLM chooses which repairs to use and in what order; the Planning agent fills each step's target, current value, target value, rollback value and evidence citation from the observations. With *Compare all planners*, the sandbox shows the same model answer twice: **Direct model** (as written) and **Model + evidence binding**, at no extra inference cost.
 
 In **Chaos Laboratory**, choose a fault and **Run with agents**. *Rules first* calls the LLM only when no rule-based plan is admissible. *Compare all planners* sends every planner to the sandbox. Agent hand-offs and decisions appear in **Agent Observatory**. A human still approves every live repair.
 

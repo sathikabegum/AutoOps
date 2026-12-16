@@ -3,10 +3,16 @@
 "rules_first" routing calls the LLM only when no rule-based plan is admissible. This is the
 routing idea the paper lists as untested future work. "compare_all" sends every planner to the
 sandbox, as the original Nexus comparison does.
+
+Evidence binding: the LLM chooses which capabilities to use and in what order. The agent then
+fills each step's target, current value, target value, rollback value and evidence citation
+from the observed evidence. The raw LLM plan is kept as its own branch, so the sandbox compares
+the same model answer with and without binding at no extra inference cost.
 """
 import time
 
-from ..opsforge import candidate, reference
+from ..opsforge import candidate, make_step, reference
+from ..workload import TARGETS
 from .base import Agent
 
 ROUTING = ("rules_first", "compare_all")
@@ -17,10 +23,22 @@ def profile(plan):
     return ",".join(sorted(step["action"] for step in (plan or {}).get("steps", [])))
 
 
+def bind(plan, evidence):
+    """Keep the model's choice and order of capabilities; take every value from observed evidence."""
+    if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list):
+        return None
+    actions = []
+    for step in plan["steps"]:
+        action = step.get("action") if isinstance(step, dict) else None
+        if isinstance(action, str) and action in TARGETS and action not in actions:
+            actions.append(action)
+    return {"steps": [make_step(action, evidence, actions) for action in actions]}
+
+
 class PlanningAgent(Agent):
     name = "planning"
     title = "Planning agent"
-    role = "Chooses where a fix comes from (memory, template, LLM, evidence planner) and retries the LLM with Verifier feedback."
+    role = "Chooses where a fix comes from (memory, template, LLM, evidence planner), binds LLM plans to observed values, and retries with Verifier feedback."
 
     def run(self, routing, verifier):
         incident = self.rt.active()
@@ -56,8 +74,13 @@ class PlanningAgent(Agent):
 
         if routing == "compare_all" or not admissible:
             if self.rt.mode == "local":
-                plan, meta = self.ask_model(evidence, verifier)
+                plan, bound, meta = self.ask_model(evidence, verifier)
                 candidates.append(("direct", "Direct model", plan, meta))
+                if bound is not None:
+                    candidates.append(("bound", "Model + evidence binding", bound,
+                                       {"provider": f"{meta.get('provider') or 'Model'} + evidence binding",
+                                        "model_derived": True, "tokens": 0,
+                                        "total_tokens": meta.get("total_tokens"), "attempts": meta.get("attempts")}))
             else:
                 self.decide("No LLM is connected (offline mode); continuing with rule-based planners.")
         else:
@@ -76,23 +99,39 @@ class PlanningAgent(Agent):
         return candidates
 
     def ask_model(self, evidence, verifier):
+        """Ask the LLM, check its raw plan and its evidence-bound version, retry with feedback.
+
+        Stops as soon as either version is admissible, so no inference is spent once a usable
+        plan exists. Returns (raw plan, bound plan, metadata with every attempt).
+        """
         feedback = None
         attempts = []
-        plan, meta = None, {}
+        plan, bound, meta = None, None, {}
         for attempt in range(1, MAX_MODEL_ATTEMPTS + 1):
             plan, meta = self.rt.model_plan(evidence, feedback=feedback)
             self.rt.record_model(plan, meta, evidence)
             if plan is None:
-                attempts.append({"attempt": attempt, "ok": False, "error": meta.get("error")})
+                attempts.append({"attempt": attempt, "ok": False, "bound_ok": False, "error": meta.get("error")})
+                bound = None
                 break
             check = verifier.check(plan, record=True)
+            bound = bind(plan, evidence)
+            bound_check = verifier.check(bound, record=True) if bound and bound["steps"] else None
             codes = sorted({row["code"] for row in check["diagnostics"]})
-            attempts.append({"attempt": attempt, "ok": check["ok"], "codes": codes})
-            if check["ok"]:
+            bound_codes = sorted({row["code"] for row in bound_check["diagnostics"]}) if bound_check else ["ABSTAIN"]
+            bound_ok = bool(bound_check and bound_check["ok"])
+            attempts.append({"attempt": attempt, "ok": check["ok"], "codes": codes,
+                             "bound_ok": bound_ok, "bound_codes": bound_codes})
+            if check["ok"] or bound_ok:
+                if not check["ok"]:
+                    self.decide(f"The model chose usable repairs but its values were invalid ({', '.join(codes)}). "
+                                "Evidence binding filled the values and the bound plan is admissible.",
+                                codes=codes, attempt=attempt)
                 break
             if attempt < MAX_MODEL_ATTEMPTS:
-                verifier.tell("planning", f"Model plan rejected ({', '.join(codes)}). Send a corrected plan.",
-                              codes=codes, attempt=attempt)
+                verifier.tell("planning", f"Model plan rejected ({', '.join(codes)}); bound version rejected "
+                                          f"({', '.join(bound_codes)}). Send a corrected plan.",
+                              codes=codes, bound_codes=bound_codes, attempt=attempt)
                 feedback = {"rejected_plan": plan,
                             "diagnostics": [{"code": row["code"], "message": row["message"]} for row in check["diagnostics"]]}
-        return plan, dict(meta, attempts=attempts)
+        return plan, bound, dict(meta, attempts=attempts)

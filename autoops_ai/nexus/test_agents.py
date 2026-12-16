@@ -16,7 +16,9 @@ from .server import handler
 
 FAKE_RUNNER = """#!{python}
 # Test stand-in for the Groq runner. It builds a plan from the probe evidence it receives.
-# Without verifier feedback it returns the steps in reverse (wrong) order; with feedback, the right order.
+# mode "order": wrong order until it gets verifier feedback, then the right order.
+# mode "values": right actions and order, but always a no-op transition (desired = current value),
+# the failure seen with the real model.
 import json, sys
 for line in sys.stdin:
     request = json.loads(line)
@@ -27,10 +29,11 @@ for line in sys.stdin:
     for row in payload["evidence"]:
         data = row["data"]
         if row["probe"] in payload["catalogue"] and data and data["observed"] != data["baseline"]:
+            desired = data["observed"] if {mode!r} == "values" else data["baseline"]
             steps.append({{"id": row["probe"], "action": row["probe"], "target": data["target"],
-                          "expected": data["observed"], "desired": data["baseline"], "rollback": data["observed"],
+                          "expected": data["observed"], "desired": desired, "rollback": data["observed"],
                           "evidence": [row["id"]], "depends_on": []}})
-    steps.sort(key=lambda step: step["action"], reverse="previous_attempt" not in payload)
+    steps.sort(key=lambda step: step["action"], reverse={mode!r} == "order" and "previous_attempt" not in payload)
     print(json.dumps({{"content": json.dumps({{"steps": steps}}), "promptTokens": 10, "instructionTokens": 0,
                       "returnedTokens": 5, "generationMs": 1.0, "error": None, "provider": "Fake LLM"}}))
 """
@@ -75,9 +78,9 @@ class AgentFlow(unittest.TestCase):
         self.addCleanup(runtime.close)
         return runtime
 
-    def fake_runner(self):
-        path = Path(self.temp.name) / "fake_runner.py"
-        path.write_text(FAKE_RUNNER.format(python=sys.executable, log=str(self.log)))
+    def fake_runner(self, mode="order"):
+        path = Path(self.temp.name) / f"fake_runner_{mode}.py"
+        path.write_text(FAKE_RUNNER.format(python=sys.executable, log=str(self.log), mode=mode))
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
         return str(path)
 
@@ -139,11 +142,28 @@ class AgentFlow(unittest.TestCase):
         self.assertEqual(len(rejection), 1)
         self.assertIn("ORDER", rejection[0]["codes"])
         branches = {row["id"]: row for row in self.incident(runtime)["branches"]}
-        self.assertEqual(set(branches), {"reference", "direct", "grounded", "observe"})
+        self.assertEqual(set(branches), {"reference", "direct", "bound", "grounded", "observe"})
         self.assertEqual(branches["direct"]["status"], "verified")
-        self.assertEqual([row["ok"] for row in branches["direct"]["provenance"]["attempts"]], [False, True])
+        self.assertEqual(branches["bound"]["status"], "verified")
+        attempts = branches["direct"]["provenance"]["attempts"]
+        self.assertEqual([(row["ok"], row["bound_ok"]) for row in attempts], [(False, False), (True, True)])
+        self.assertIn("ORDER", attempts[0]["bound_codes"])
         self.assertEqual(branches["direct"]["provenance"]["provider"], "Fake LLM")
         self.assertIsNotNone(summary["recommendation"])
+
+    def test_evidence_binding_rescues_invalid_model_values(self):
+        runtime = self.make_runtime(self.fake_runner("values"))
+        summary = self.command("autopilot", runtime, scenario="lock_guard", routing="compare_all")
+        self.assertEqual(len(self.model_calls()), 1)          # bound plan was admissible, so no retries
+        branches = {row["id"]: row for row in self.incident(runtime)["branches"]}
+        self.assertEqual(branches["direct"]["status"], "rejected")
+        self.assertIn("TRANSITION", {row["code"] for row in branches["direct"]["compilation"]["diagnostics"]})
+        self.assertEqual(branches["bound"]["status"], "verified")
+        self.assertTrue(branches["bound"]["provenance"]["model_derived"])
+        self.assertEqual(branches["bound"]["provenance"]["total_tokens"], 15)
+        self.assertEqual(summary["recommendation"], "reference")   # tie on mutations: no-inference rule wins
+        decisions = [row["detail"]["summary"] for row in self.events("agent_decision", runtime)]
+        self.assertTrue(any("Evidence binding filled the values" in text for text in decisions))
 
     def test_execution_feeds_trust_and_memory_reuse(self):
         self.command("autopilot", scenario="guard")

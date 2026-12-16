@@ -503,7 +503,9 @@ class Runtime:
         require(self.live.fingerprint() == observed, "Branch isolation invariant failed.")
         eligible = [row for row in incident["branches"] if row["status"] == "verified" and row["equivalent"]]
         def rank(row):
-            token_cost = row["provenance"].get("total_tokens") if row["id"] == "direct" else 0
+            # Branches built from a model answer carry that answer's inference cost.
+            model_based = row["id"] == "direct" or row["provenance"].get("model_derived")
+            token_cost = row["provenance"].get("total_tokens") if model_based else 0
             return (len(row["outcome"]["mutations"]), token_cost if token_cost is not None else float("inf"),
                     row["id"] != "reference", row["outcome"]["duration_ms"])
 
