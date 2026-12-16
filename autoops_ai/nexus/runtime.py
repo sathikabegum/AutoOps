@@ -380,14 +380,17 @@ class Runtime:
         ), "evidence": canonical({"evidence": evidence, "catalogue": TARGETS,
                                   "requirements": "Database guard removal requires a writable, unlocked writer."}),
                    "maxTokens": 720}
+        provider = "Apple Foundation Models"
         try:
             result = subprocess.run([self.runner], input=canonical(request) + "\n", text=True,
                                     capture_output=True, timeout=20, check=True)
             response = json.loads(result.stdout)
+            # Runners may name themselves (the Groq runner does). The Apple runner does not.
+            provider = response.get("provider") or provider
             require(not response.get("error"), response.get("error"))
             raw = response["content"]
             counts = [response.get(key) for key in ("returnedTokens", "promptTokens", "instructionTokens")]
-            meta = {"provider": "Apple Foundation Models", "tokens": counts[0],
+            meta = {"provider": provider, "model": response.get("model"), "tokens": counts[0],
                     "prompt_tokens": counts[1], "instruction_tokens": counts[2],
                     "total_tokens": sum(counts) if all(type(value) is int for value in counts) else None,
                     "duration_ms": round((time.monotonic() - began) * 1000, 2), "raw": raw}
@@ -396,7 +399,7 @@ class Runtime:
             except (TypeError, ValueError):
                 return None, meta | {"error": "The model response did not parse as an exact JSON plan."}
         except (LabError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-            return None, {"provider": "Apple Foundation Models", "error": str(exc),
+            return None, {"provider": provider, "error": str(exc),
                           "duration_ms": round((time.monotonic() - began) * 1000, 2)}
 
     def branch(self, branch_id, scenario, expected, compilation, out):
@@ -431,7 +434,7 @@ class Runtime:
         if self.mode == "local":
             self.stage("plan", "done" if model is not None else "blocked", model_meta.get("error", "Live model returned a proposal."),
                        provider=model_meta["provider"], tokens=model_meta.get("tokens"),
-                       inputs=[row["id"] for row in evidence], tools=["Apple Foundation Models runner"])
+                       inputs=[row["id"] for row in evidence], tools=[f"{model_meta.get('provider') or 'Model'} runner"])
             self.event("model_proposal", self.incident["stages"]["plan"]["summary"], metadata=model_meta, plan=model)
         specs = [
             ("direct", "Direct model", model, model_meta),
