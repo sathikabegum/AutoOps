@@ -1,0 +1,196 @@
+"""Checks for the agent layer: SLA rules, the autopilot hand-offs, LLM retries, trust and escalation."""
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from .agents import sla
+from .runtime import LabError, Runtime
+from .server import handler
+
+FAKE_RUNNER = """#!{python}
+# Test stand-in for the Groq runner. It builds a plan from the probe evidence it receives.
+# Without verifier feedback it returns the steps in reverse (wrong) order; with feedback, the right order.
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    payload = json.loads(request["evidence"])
+    with open({log!r}, "a") as log:
+        log.write(json.dumps({{"feedback": "previous_attempt" in payload}}) + "\\n")
+    steps = []
+    for row in payload["evidence"]:
+        data = row["data"]
+        if row["probe"] in payload["catalogue"] and data and data["observed"] != data["baseline"]:
+            steps.append({{"id": row["probe"], "action": row["probe"], "target": data["target"],
+                          "expected": data["observed"], "desired": data["baseline"], "rollback": data["observed"],
+                          "evidence": [row["id"]], "depends_on": []}})
+    steps.sort(key=lambda step: step["action"], reverse="previous_attempt" not in payload)
+    print(json.dumps({{"content": json.dumps({{"steps": steps}}), "promptTokens": 10, "instructionTokens": 0,
+                      "returnedTokens": 5, "generationMs": 1.0, "error": None, "provider": "Fake LLM"}}))
+"""
+
+
+class SLARules(unittest.TestCase):
+    T = 1_000_000.0
+
+    def test_priorities(self):
+        self.assertEqual(sla.assess(["sqlite"], opened_at=self.T, now=self.T)["priority"], "P1")
+        self.assertEqual(sla.assess(["sqlite", "gateway"], compound=True, opened_at=self.T, now=self.T)["priority"], "P0")
+        self.assertEqual(sla.assess(["gateway", "delivery"], opened_at=self.T, now=self.T)["priority"], "P2")
+        self.assertEqual(sla.assess(["http_control"], opened_at=self.T, now=self.T)["priority"], "P4")
+        self.assertEqual(sla.assess(["unknown"], opened_at=self.T, now=self.T)["priority"], "P3")
+        stale = sla.assess([], opened_at=self.T, now=self.T)
+        self.assertEqual((stale["priority"], stale["deadline_seconds"]), ("P4", None))
+
+    def test_ageing_keeps_the_original_deadline(self):
+        early = sla.assess(["sqlite"], opened_at=self.T, now=self.T + 400)
+        self.assertEqual(early["priority"], "P1")
+        aged = sla.assess(["sqlite"], opened_at=self.T, now=self.T + 500)
+        self.assertEqual((aged["priority"], aged["deadline_seconds"], aged["overdue"]), ("P0", 900, False))
+        late = sla.assess(["sqlite"], opened_at=self.T, now=self.T + 901)
+        self.assertTrue(late["overdue"] and late["escalate"])
+
+    def test_failing_services(self):
+        sample = {"services": {"sqlite": {"ok": False}, "gateway": {"ok": True}}}
+        self.assertEqual(sla.failing_services(sample), ["sqlite"])
+        self.assertEqual(sla.failing_services(None), [])
+
+
+class AgentFlow(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.log = Path(self.temp.name) / "model_calls.jsonl"
+        self.runtime = self.make_runtime()
+
+    def make_runtime(self, runner=None):
+        runtime = Runtime(Path(self.temp.name) / f"events-{time.monotonic_ns()}.sqlite3",
+                          model_runner=runner, telemetry_interval=60)
+        self.addCleanup(runtime.close)
+        return runtime
+
+    def fake_runner(self):
+        path = Path(self.temp.name) / "fake_runner.py"
+        path.write_text(FAKE_RUNNER.format(python=sys.executable, log=str(self.log)))
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return str(path)
+
+    def model_calls(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def command(self, name, runtime=None, **payload):
+        return (runtime or self.runtime).command(name, payload)
+
+    def incident(self, runtime=None):
+        return json.loads((runtime or self.runtime).view)["incident"]
+
+    def events(self, kind, runtime=None):
+        return [row for row in self.incident(runtime)["events"] if row["kind"] == kind]
+
+    def messages(self, sender, to, runtime=None):
+        return [row["detail"] for row in self.events("agent_message", runtime)
+                if row["detail"]["sender"] == sender and row["detail"]["to"] == to]
+
+    def approve_and_execute(self, runtime=None):
+        incident = self.incident(runtime)
+        branch = next(row for row in incident["branches"] if row["id"] == incident["recommendation"])
+        approval = self.command("review", runtime, branch=branch["id"], decision="approve",
+                                hash=branch["compilation"]["compiled_hash"], fingerprint=branch["fingerprint"])
+        return self.command("execute", runtime, approval=approval["id"])
+
+    def test_autopilot_priorities_and_recommendations(self):
+        expected = {"guard": ("P1", True), "lock_guard": ("P0", True), "route": ("P2", True),
+                    "listener_route": ("P1", True), "ambiguous": ("P1", False), "stale_alert": ("P4", False)}
+        for fault, (priority, repairable) in expected.items():
+            with self.subTest(fault=fault):
+                summary = self.command("autopilot", scenario=fault)
+                self.assertEqual(summary["priority"], priority)
+                if repairable:
+                    self.assertEqual(summary["status"], "awaiting approval")
+                    self.assertEqual(summary["recommendation"], "reference")
+                    self.assertEqual({row["id"] for row in summary["branches"]}, {"reference", "observe"})
+                    self.assertTrue(self.messages("verifier", "human"))
+                else:
+                    self.assertEqual(summary["status"], "abstained")
+                    self.assertIsNone(summary["recommendation"])
+                    self.assertTrue(self.messages("rca", "human"))
+                self.assertTrue(self.messages("monitoring", "rca"))
+                self.command("reset")
+
+    def test_rules_first_does_not_call_the_model(self):
+        runtime = self.make_runtime(self.fake_runner())
+        summary = self.command("autopilot", runtime, scenario="lock_guard")
+        self.assertEqual(summary["recommendation"], "reference")
+        self.assertEqual(self.model_calls(), [])
+        decisions = [row["detail"]["summary"] for row in self.events("agent_decision", runtime)]
+        self.assertTrue(any("LLM was not called" in text for text in decisions))
+
+    def test_compare_all_retries_the_model_with_verifier_feedback(self):
+        runtime = self.make_runtime(self.fake_runner())
+        summary = self.command("autopilot", runtime, scenario="lock_guard", routing="compare_all")
+        self.assertEqual([call["feedback"] for call in self.model_calls()], [False, True])
+        rejection = self.messages("verifier", "planning", runtime)
+        self.assertEqual(len(rejection), 1)
+        self.assertIn("ORDER", rejection[0]["codes"])
+        branches = {row["id"]: row for row in self.incident(runtime)["branches"]}
+        self.assertEqual(set(branches), {"reference", "direct", "grounded", "observe"})
+        self.assertEqual(branches["direct"]["status"], "verified")
+        self.assertEqual([row["ok"] for row in branches["direct"]["provenance"]["attempts"]], [False, True])
+        self.assertEqual(branches["direct"]["provenance"]["provider"], "Fake LLM")
+        self.assertIsNotNone(summary["recommendation"])
+
+    def test_execution_feeds_trust_and_memory_reuse(self):
+        self.command("autopilot", scenario="guard")
+        receipt = self.approve_and_execute()
+        self.assertTrue(receipt["outcome"]["passed"])
+        self.assertTrue(self.messages("execution", "feedback"))
+        trust = json.loads(self.runtime.view)["trust"]
+        self.assertEqual(trust, [{"profile": "remove_fixture_guard", "uses": 1, "successes": 1, "score": 1.0}])
+        self.command("reset")
+        summary = self.command("autopilot", scenario="guard")
+        self.assertIn("memory", {row["id"] for row in summary["branches"]})
+        memory = next(row for row in self.incident()["branches"] if row["id"] == "memory")
+        self.assertEqual(memory["status"], "verified")
+        self.assertEqual(memory["provenance"]["trust"]["successes"], 1)
+
+    def test_sla_escalates_once_when_overdue(self):
+        self.command("autopilot", scenario="guard")
+        later = time.time() + 10_000
+        self.runtime.read(self.runtime.agents.sla.watch, later)
+        self.runtime.read(self.runtime.agents.sla.watch, later + 1)
+        self.assertEqual(len(self.events("escalated")), 1)
+        self.assertEqual(self.incident()["sla"]["priority"], "P0")
+        self.assertTrue(self.messages("sla", "human"))
+
+    def test_bad_routing_is_rejected(self):
+        with self.assertRaises(LabError):
+            self.command("autopilot", scenario="guard", routing="anything")
+
+    def test_autopilot_over_http(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler(self.runtime, set()))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        client = HTTPConnection("127.0.0.1", server.server_port, timeout=4)
+        client.request("POST", "/autopilot", body=json.dumps({"scenario": "guard"}),
+                       headers={"Content-Type": "application/json", "X-Nexus-Operator": "local"})
+        self.assertEqual(client.getresponse().status, 202)
+        client.close()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            state = json.loads(self.runtime.view)
+            if state["incident"] and state["incident"]["status"] == "awaiting approval" and not state["busy"]:
+                break
+            time.sleep(.1)
+        self.assertEqual(json.loads(self.runtime.view)["incident"]["status"], "awaiting approval")
+        self.assertEqual(len(json.loads(self.runtime.view)["agents"]), 8)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,7 +11,7 @@ from .journal import canonical
 from .runtime import LabError, Runtime, require
 
 COMMANDS = {"settings", "start", "probe", "investigate", "refresh", "propose", "step", "compile",
-            "compare", "review", "execute", "retrieve", "reset", "stop"}
+            "compare", "review", "execute", "retrieve", "reset", "stop", "autopilot"}
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -109,7 +109,7 @@ def handler(runtime, allowed_origins):
                 payload = json.loads(self.rfile.read(length))
                 require(isinstance(payload, dict), "The command body must be a JSON object.")
                 canonical(payload)
-                deferred = name in {"compare", "execute"}
+                deferred = name in {"compare", "execute", "autopilot"}
                 result = runtime.command(name, payload, async_job=deferred)
                 self.send(result if not deferred else {"accepted": True},
                           HTTPStatus.ACCEPTED if deferred else HTTPStatus.OK)

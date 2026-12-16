@@ -9,6 +9,7 @@ import threading
 import time
 from uuid import uuid4
 
+from .agents.coordinator import Coordinator
 from .journal import Journal, canonical, digest, verify_events
 from .opsforge import (CAPABILITIES, FRESH_SECONDS, POLICY, SCOPE, candidate, compile_plan, diagnostic,
                        make_step, reference)
@@ -16,7 +17,7 @@ from .workload import CATALOGUE, EDGES, FAULTS, SERVICES, TARGETS, Twin
 
 PIPELINE = [
     ("monitor", "Monitoring"), ("detect", "Anomaly detection"), ("probe", "Evidence gathering"),
-    ("diagnose", "Root-cause analysis"), ("plan", "Candidate planning"), ("compile", "Plan compilation"),
+    ("diagnose", "Root-cause analysis"), ("sla", "SLA prioritisation"), ("plan", "Candidate planning"), ("compile", "Plan compilation"),
     ("policy", "Policy validation"), ("sandbox", "Sandbox verification"), ("approve", "Human approval"),
     ("execute", "Execution"), ("verify", "Functional verification"), ("memory", "Memory admission"),
 ]
@@ -111,6 +112,7 @@ class Runtime:
         self.current = None
         self.error = None
         self.busy = None
+        self.agents = Coordinator(self)
         self.tick()
 
     def close(self):
@@ -136,6 +138,11 @@ class Runtime:
             self.measure()
         except Exception as exc:
             self.error = f"Telemetry collection failed: {exc}"
+        if hasattr(self, "agents"):
+            try:
+                self.agents.sla.watch()
+            except Exception as exc:
+                self.error = f"SLA check failed: {exc}"
         self.publish()
 
     def measure(self):
@@ -175,7 +182,9 @@ class Runtime:
             "catalogue": [{"action": key, "label": value[0], "effect": value[1], "target": TARGETS[key],
                            "segment": value[2]} for key, value in CATALOGUE.items()],
             "busy": self.busy, "error": self.error, "stopped": self.stop.is_set(),
-            "history": self.history(), "memory": memory, "policy": POLICY, "capabilities": CAPABILITIES,
+            "agents": self.agents.describe() if hasattr(self, "agents") else [],
+            "history": self.history(), "memory": memory, "trust": self.journal.trust_scores(),
+            "policy": POLICY, "capabilities": CAPABILITIES,
         }
         with self.change:
             self.serial += 1
@@ -260,6 +269,7 @@ class Runtime:
             "stages": {}, "evidence": [], "diagnosis": None, "proposal": None, "compilation": None,
             "branches": [], "recommendation": None, "approval": None, "certificate": None,
             "fingerprint": None, "fault": scenario, "lookup": None, "check": None, "probes": 0,
+            "opened_at": time.time(), "sla": None,
         }
         incident = self.incident
         self.stage("monitor", "done", "Baseline functional checks passed.", start, tools=["SQLite rollback probe", "Loopback GET probes"])
@@ -296,10 +306,11 @@ class Runtime:
                    tools=["Deterministic candidate-set reduction"])
         self.event("hypotheses", result["verdict"], before=previous["count"] if previous else None,
                    after=result["count"], forecast=result["forecast"], previous_forecast=previous["forecast"] if previous else None)
+        self.agents.sla.run()
 
     def do_probe(self, payload):
         incident = self.active()
-        require(not self.busy or self.busy in ("probe", "investigate"), "Finish the current stage first.")
+        require(not self.busy or self.busy in ("probe", "investigate", "autopilot"), "Finish the current stage first.")
         options = incident["diagnosis"]["probes"]
         key = payload.get("probe") or (options[0]["id"] if options else None)
         require(isinstance(key, str) and any(row["id"] == key for row in options), "Choose an available diagnostic probe.")
@@ -369,7 +380,7 @@ class Runtime:
         self.event("compiled", incident["stages"]["compile"]["summary"], result=result)
         return result
 
-    def model_plan(self, evidence):
+    def model_plan(self, evidence, feedback=None):
         began = time.monotonic()
         if self.mode != "local":
             return None, {"provider": None, "error": "Offline mode. Live model inference was skipped."}
@@ -378,7 +389,8 @@ class Runtime:
             '(array of cited observation IDs), depends_on (array of step IDs). Use only the supplied catalogue and '
             "observable evidence, with rollback equal to expected and values as integers. Use empty steps when uncertain."
         ), "evidence": canonical({"evidence": evidence, "catalogue": TARGETS,
-                                  "requirements": "Database guard removal requires a writable, unlocked writer."}),
+                                  "requirements": "Database guard removal requires a writable, unlocked writer.",
+                                  **({"previous_attempt": feedback} if feedback else {})}),
                    "maxTokens": 720}
         provider = "Apple Foundation Models"
         try:
@@ -419,6 +431,20 @@ class Runtime:
                     "mutations": [], "duration_ms": None, "rollback": "not required"}
 
     def do_compare(self, payload):
+        incident, evidence, scenario, observed, started = self.begin_sandbox()
+        model, model_meta = self.model_plan(evidence)
+        self.record_model(model, model_meta, evidence)
+        specs = [
+            ("direct", "Direct model", model, model_meta),
+            ("grounded", "Evidence-grounded", candidate(evidence), {"provider": "Observable-evidence planner", "tokens": 0}),
+            ("reference", "Deterministic reference", reference(evidence), {"provider": "Allowlisted runbook", "tokens": 0}),
+        ]
+        if "plan" in payload:
+            specs.append(("manual", "Judge plan", payload["plan"], {"provider": "Local operator", "tokens": 0}))
+        specs.append(("observe", "Observation", None, {"provider": "No intervention", "tokens": 0}))
+        self.run_sandbox(incident, specs, scenario, observed, started)
+
+    def begin_sandbox(self):
         incident = self.active()
         self.invalidate("New branch comparison")
         incident["recommendation"] = None
@@ -430,20 +456,16 @@ class Runtime:
         require(observed == incident["fingerprint"], "The live state changed. Refresh evidence before comparing.")
         self.stage("sandbox", "running", "Preparing isolated clones and candidates.")
         self.event("comparison_started", "Preparing isolated branches", fingerprint=observed)
-        model, model_meta = self.model_plan(evidence)
+        return incident, evidence, scenario, observed, started
+
+    def record_model(self, model, model_meta, evidence):
         if self.mode == "local":
             self.stage("plan", "done" if model is not None else "blocked", model_meta.get("error", "Live model returned a proposal."),
                        provider=model_meta["provider"], tokens=model_meta.get("tokens"),
                        inputs=[row["id"] for row in evidence], tools=[f"{model_meta.get('provider') or 'Model'} runner"])
             self.event("model_proposal", self.incident["stages"]["plan"]["summary"], metadata=model_meta, plan=model)
-        specs = [
-            ("direct", "Direct model", model, model_meta),
-            ("grounded", "Evidence-grounded", candidate(evidence), {"provider": "Observable-evidence planner", "tokens": 0}),
-            ("reference", "Deterministic reference", reference(evidence), {"provider": "Allowlisted runbook", "tokens": 0}),
-        ]
-        if "plan" in payload:
-            specs.append(("manual", "Judge plan", payload["plan"], {"provider": "Local operator", "tokens": 0}))
-        specs.append(("observe", "Observation", None, {"provider": "No intervention", "tokens": 0}))
+
+    def run_sandbox(self, incident, specs, scenario, observed, started):
         incident["branches"] = []
         messages = queue.SimpleQueue()
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="nexus-branch") as pool:
@@ -530,7 +552,8 @@ class Runtime:
         incident["approval"] = {"id": uuid4().hex, "branch": branch["id"], "hash": plan_hash,
                                 "fingerprint": fingerprint, "incident": incident["id"], "environment": self.environment,
                                 "generation": self.live.generation, "approver": "Local demo operator",
-                                "at": time.time(), "expires": time.time() + APPROVAL_SECONDS}
+                                "at": time.time(),
+                                "expires": time.time() + ((incident.get("sla") or {}).get("approval_seconds") or APPROVAL_SECONDS)}
         self.stage("approve", "done", "The operator approved the exact sandboxed plan and live state.")
         self.event("approved", self.incident["stages"]["approve"]["summary"], approval=incident["approval"])
         return incident["approval"]
@@ -598,7 +621,11 @@ class Runtime:
             self.journal.remember(memory)
             self.stage("memory", "done", "Verified recovery admitted.", tools=["Functional result", "Control integrity", "Provenance"])
             self.event("memory_admitted", "Verified recovery admitted into local memory", source=memory["reused_from"])
+        self.agents.after_execution(latest["compiled"], outcome)
         return certificate
+
+    def do_autopilot(self, payload):
+        return self.agents.run(payload)
 
     def do_retrieve(self, _payload):
         incident = self.active()

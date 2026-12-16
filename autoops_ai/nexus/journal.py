@@ -30,6 +30,8 @@ class Journal:
             CREATE TABLE IF NOT EXISTS events (incident TEXT, sequence INTEGER, body TEXT,
                 PRIMARY KEY (incident, sequence));
             CREATE TABLE IF NOT EXISTS memory (incident TEXT PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS trust (profile TEXT PRIMARY KEY, uses INTEGER NOT NULL,
+                successes INTEGER NOT NULL, updated REAL NOT NULL);
         """)
 
     def write(self, incident, kind, detail, snapshot):
@@ -60,3 +62,20 @@ class Journal:
 
     def memories(self):
         return [json.loads(row[0]) for row in self.db.execute("SELECT body FROM memory ORDER BY rowid DESC LIMIT 50")]
+
+    def record_trust(self, profile, success):
+        """Count one live execution of a repair profile (the sorted set of actions)."""
+        with self.db:
+            self.db.execute("""INSERT INTO trust VALUES (?, 1, ?, ?)
+                ON CONFLICT(profile) DO UPDATE SET uses = uses + 1, successes = successes + excluded.successes,
+                updated = excluded.updated""", (profile, int(bool(success)), time.time()))
+        return self.trust(profile)
+
+    def trust(self, profile):
+        row = self.db.execute("SELECT uses, successes FROM trust WHERE profile = ?", (profile,)).fetchone()
+        uses, successes = row if row else (0, 0)
+        return {"profile": profile, "uses": uses, "successes": successes,
+                "score": round(successes / uses, 3) if uses else None}
+
+    def trust_scores(self):
+        return [self.trust(row[0]) for row in self.db.execute("SELECT profile FROM trust ORDER BY updated DESC LIMIT 50")]

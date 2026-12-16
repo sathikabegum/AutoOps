@@ -8,6 +8,8 @@ stays valid, and when to escalate.
 """
 import time
 
+from .base import Agent, functional_failures
+
 # Business importance of each service. Nexus lab ids first, Kubernetes ids later.
 CRITICALITY = {
     "sqlite": "critical",        # Orders Database
@@ -21,7 +23,8 @@ CRITICALITY = {
 BASE_PRIORITY = {"critical": 1, "high": 2, "medium": 3, "low": 4}
 DEADLINE_SECONDS = {0: 5 * 60, 1: 15 * 60, 2: 60 * 60, 3: 4 * 60 * 60, 4: None}
 # Urgent incidents get a shorter approval window, so an approval can't sit around while the system changes.
-APPROVAL_SECONDS = {0: 60, 1: 120, 2: 180, 3: 180, 4: 180}
+APPROVAL_SECONDS = {0: 120, 1: 150, 2: 180, 3: 180, 4: 180}
+OPEN_STATUSES = {"investigating", "planning", "sandbox", "awaiting approval", "executing", "abstained", "execution_failed"}
 
 
 def assess(failing, compound=False, opened_at=None, now=None):
@@ -74,3 +77,43 @@ def assess(failing, compound=False, opened_at=None, now=None):
 def failing_services(sample):
     """Service ids whose check failed, from a Twin.sample() result."""
     return [service for service, health in (sample or {}).get("services", {}).items() if not health.get("ok")]
+
+
+class SLAAgent(Agent):
+    name = "sla"
+    title = "SLA agent"
+    role = "Sets priority P0-P4, the deadline and the approval window; raises priority as time passes and escalates when overdue."
+
+    def assess_incident(self, incident, now=None):
+        diagnosis = incident.get("diagnosis") or {}
+        # Compound is judged from RCA's result, never from the injected fault's label.
+        compound = len(diagnosis.get("forecast") or []) > 1
+        return assess(functional_failures(incident), compound=compound, opened_at=incident.get("opened_at"), now=now)
+
+    def run(self, now=None):
+        incident = self.rt.incident
+        if not incident:
+            return None
+        began = time.monotonic()
+        previous = incident.get("sla")
+        result = self.assess_incident(incident, now)
+        result["escalated"] = bool(previous and previous.get("escalated"))
+        incident["sla"] = result
+        self.rt.stage("sla", "done", f"{result['priority']}. {result['reason']}", began, agent=self.name)
+        if not previous or previous["priority"] != result["priority"]:
+            self.rt.event("sla_assessed", f"Priority {result['priority']}", sla=result,
+                          previous=previous["priority"] if previous else None)
+        return result
+
+    def watch(self, now=None):
+        """Called on every telemetry tick: age the incident and escalate once when overdue."""
+        incident = self.rt.incident
+        if not incident or not incident.get("sla") or incident["status"] not in OPEN_STATUSES:
+            return None
+        result = self.run(now)
+        if result["overdue"] and not result["escalated"]:
+            result["escalated"] = True
+            self.tell("human", f"{result['priority']} incident passed its deadline without recovery. Escalating to on-call.",
+                      priority=result["priority"])
+            self.rt.event("escalated", "SLA deadline passed", sla=result)
+        return result
