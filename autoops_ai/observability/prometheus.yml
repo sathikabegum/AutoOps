@@ -1,0 +1,10 @@
+# Prometheus for the AutoOps Nexus lab. Started by observability.sh, never as a background service.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: nexus
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:8747"]   # the Nexus API; change if you set NEXUS_API_PORT

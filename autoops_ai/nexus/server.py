@@ -8,6 +8,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .journal import canonical
+from .metrics import CONTENT_TYPE, render
 from .runtime import LabError, Runtime, require
 
 COMMANDS = {"settings", "start", "probe", "investigate", "refresh", "propose", "step", "compile",
@@ -69,6 +70,8 @@ def handler(runtime, allowed_origins):
                     self.send({"ok": True})
                 elif url.path == "/analytics":
                     self.send(runtime.read(runtime.analytics))
+                elif url.path == "/metrics":
+                    self.send(runtime.read(render, runtime), content_type=CONTENT_TYPE)
                 elif url.path in ("/replay", "/report", "/record", "/copilot"):
                     key = query.get("id", [""])[0]
                     require(len(key) == 11 and key.startswith("NX-") and all(c in "0123456789ABCDEF" for c in key[3:]),

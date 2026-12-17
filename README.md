@@ -52,7 +52,18 @@ export GROQ_MODEL=openai/gpt-oss-120b
 NEXUS_MODEL_RUNNER="$PWD/autoops_ai/nexus/groq_runner.py" ./autoops_ai/nexus.sh
 ```
 
-Tests: `python3 -B -m unittest autoops_ai.nexus.test_nexus autoops_ai.nexus.test_agents`
+### Metrics and Grafana
+
+The API serves Prometheus metrics at `http://127.0.0.1:8747/metrics`: live service checks, the open incident and its SLA priority, recoveries, recovery time, OpsForge rejection reasons, planner outcomes, LLM tokens and trust scores. A ready-made Grafana dashboard reads them.
+
+```sh
+brew install prometheus grafana       # once
+./autoops_ai/observability.sh         # second terminal, while Nexus is running; Ctrl+C stops both
+```
+
+Open **http://127.0.0.1:3100** for the AutoOps Nexus dashboard (Prometheus is on `127.0.0.1:9091`). Both listen on loopback only, keep their data in `autoops_ai/observability/.state`, and are not installed as background services.
+
+Tests: `python3 -B -m unittest autoops_ai.nexus.test_nexus autoops_ai.nexus.test_agents autoops_ai.nexus.test_metrics`
 
 ## Screenshots
 
