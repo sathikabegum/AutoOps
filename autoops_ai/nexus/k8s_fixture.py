@@ -115,19 +115,16 @@ def kubeconfig_path():
     return Path(os.environ.get("NEXUS_KUBECONFIG", f"~/.kube/{KUBECONFIG_NAME}")).expanduser()
 
 
-class K8sWorkload:
+MANAGED = "app.kubernetes.io/managed-by=autoops-nexus"
+
+
+class KubeClient:
+    """kubectl pinned to the practice kubeconfig and context, with the safety check."""
+
     def __init__(self):
         self.kubectl = kubectl_binary()
         self.config = kubeconfig_path()
         self.check_safety()
-        self.namespace = f"nexus-{uuid4().hex[:10]}"
-        self.spec = dict(BASELINE)
-        self.closed = False
-        self.apply(namespace=True)
-        if not self.settle(expect_healthy=True):
-            self.close()
-            raise RuntimeError(f"The orders deployment in {self.namespace} did not become ready. "
-                               "Is the kind cluster running and nginx:1.27 loaded into it?")
 
     # --- safety -----------------------------------------------------------------------------
     def run(self, *args, data=None, timeout=30):
@@ -153,6 +150,37 @@ class K8sWorkload:
         host = urlsplit(servers[0]).hostname
         if host not in LOOPBACK:
             raise K8sSafetyError(f"The {CONTEXT} cluster must run on this machine; its server is {servers[0]}.")
+
+
+def cleanup_stale_namespaces():
+    """Delete namespaces left by an earlier Nexus run that stopped without cleaning up.
+
+    Call once at startup, before any lab copy exists. Only namespaces that Nexus itself created
+    (label managed-by=autoops-nexus and a nexus- name) on the kind-autoops cluster are touched.
+    Assumes one Nexus per practice cluster.
+    """
+    client = KubeClient()
+    code, out, err = client.run("get", "namespaces", "-l", MANAGED, "-o", "json")
+    if code:
+        raise RuntimeError(f"Could not list Nexus namespaces: {err.strip()}")
+    stale = [row["metadata"]["name"] for row in json.loads(out).get("items", [])
+             if row["metadata"]["name"].startswith("nexus-")]
+    for name in stale:
+        client.run("delete", "namespace", name, "--wait=false", timeout=30)
+    return stale
+
+
+class K8sWorkload(KubeClient):
+    def __init__(self):
+        super().__init__()
+        self.namespace = f"nexus-{uuid4().hex[:10]}"
+        self.spec = dict(BASELINE)
+        self.closed = False
+        self.apply(namespace=True)
+        if not self.settle(expect_healthy=True):
+            self.close()
+            raise RuntimeError(f"The orders deployment in {self.namespace} did not become ready. "
+                               "Is the kind cluster running and nginx:1.27 loaded into it?")
 
     # --- desired state ----------------------------------------------------------------------
     def manifests(self, namespace=False):

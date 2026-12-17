@@ -5,14 +5,17 @@ These tests never reach a real cluster. The real check is a run on the kind clus
 import json
 import os
 from pathlib import Path
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from . import k8s_fixture
-from .k8s_fixture import K8sSafetyError, K8sWorkload, register_kubernetes, unregister_kubernetes
+from .k8s_fixture import (K8sSafetyError, K8sWorkload, cleanup_stale_namespaces, register_kubernetes,
+                          unregister_kubernetes)
 from .runtime import Runtime
 from .workload import FAULTS
 
@@ -112,6 +115,31 @@ class KubernetesLab(unittest.TestCase):
         text = runtime.read(render, runtime)
         self.assertIn('nexus_service_up{name="Orders on Kubernetes",service="k8s_orders"} 0', text)
         self.assertIn("nexus_sla_level 1", text)
+
+    def test_stale_namespaces_are_removed_at_startup(self):
+        leftover = K8sWorkload()                       # a copy whose owner "crashed" without closing it
+        self.assertEqual(self.namespaces(), {leftover.namespace})
+        self.assertEqual(cleanup_stale_namespaces(), [leftover.namespace])
+        self.assertEqual(self.namespaces(), set())
+
+    def test_server_cleans_up_on_sigterm(self):
+        environment = os.environ | {"NEXUS_KUBERNETES": "1", "NEXUS_K8S_POLL_SECONDS": "0.01", "PYTHONDONTWRITEBYTECODE": "1"}
+        server = subprocess.Popen([sys.executable, "-B", "-m", "autoops_ai.nexus.server", "--port", "0",
+                                   "--journal", str(Path(self.temp.name) / "server.sqlite3")],
+                                  cwd=Path(__file__).resolve().parents[2], env=environment,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            for line in server.stdout:
+                if line.startswith("Nexus local API"):
+                    break
+            self.assertEqual(len(self.namespaces()), 1)
+            server.send_signal(signal.SIGTERM)
+            self.assertEqual(server.wait(timeout=30), 0)
+        finally:
+            if server.poll() is None:
+                server.kill()
+            server.stdout.close()
+        self.assertEqual(self.namespaces(), set())
 
     def test_registration_is_reversible(self):
         self.assertIn("bad_image", FAULTS)

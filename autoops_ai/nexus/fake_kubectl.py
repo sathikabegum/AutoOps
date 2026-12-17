@@ -83,6 +83,11 @@ def command(state, args):
                                        "command": container["command"],
                                        "memory": int(container["resources"]["limits"]["memory"][:-2])}
         return 0
+    if args[:2] == ["get", "namespaces"]:
+        # Only Nexus creates namespaces in this fake, so every one carries the managed-by label.
+        print(json.dumps({"items": [{"metadata": {"name": name, "labels": {"app.kubernetes.io/managed-by": "autoops-nexus"}}}
+                                    for name in sorted(spaces)]}))
+        return 0
     if args[:2] == ["delete", "namespace"]:
         spaces.pop(args[2], None)
         return 0
