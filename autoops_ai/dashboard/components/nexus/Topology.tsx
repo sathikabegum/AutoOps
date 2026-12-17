@@ -1,7 +1,7 @@
 "use client";
 
 import { PointerEvent, useEffect, useRef, useState } from "react";
-import { LuActivity, LuBox, LuDatabase, LuFocus, LuMaximize, LuMinus, LuPlus, LuRoute, LuSearch, LuShieldCheck } from "react-icons/lu";
+import { LuActivity, LuBox, LuBoxes, LuDatabase, LuFocus, LuMaximize, LuMinus, LuPlus, LuRoute, LuSearch, LuShieldCheck } from "react-icons/lu";
 import { Badge, PanelTitle, ms } from "./ui";
 import type { Sample, State } from "./types";
 
@@ -20,9 +20,11 @@ function mapLayout({ width, height }: Frame, portrait: boolean) {
   const positions: Record<string, Point> = portrait ? {
     monitor: [middle, top], gateway: [left, height * .37], sqlite: [right, height * .37],
     delivery: [left, height * .63], http_control: [left, height - 38], db_control: [right, height * .78],
+    k8s_orders: [right, height * .57],
   } : {
     monitor: [left, height * .48], gateway: [middle, height * .29], sqlite: [middle, height * .72],
     delivery: [right, top], http_control: [right, height * .46], db_control: [right, height * .76],
+    k8s_orders: [left, height * .86],
   };
   return { nodeWidth, positions };
 }
@@ -31,7 +33,11 @@ function connect(from: string, to: string, positions: Record<string, Point>, fra
   const [x, y] = positions[from];
   const [end, targetY] = positions[to];
   const half = nodeWidth / 2;
-  if (to === "db_control") {
+  if (to === "k8s_orders" && !portrait) {
+    // Directly below the probe runner in the left column.
+    return { path: `M${x},${y + 27} V${targetY - 27}`, port: [end, targetY - 27] };
+  }
+  if (to === "db_control" || to === "k8s_orders") {
     const rail = portrait ? frame.width - 8 : frame.height - 12;
     const path = portrait
       ? `M${x + half},${y} H${rail - 10} Q${rail},${y} ${rail},${y + 10} V${targetY - 10} Q${rail},${targetY} ${rail - 10},${targetY} H${end + half}`
@@ -55,7 +61,7 @@ function connect(from: string, to: string, positions: Record<string, Point>, fra
 }
 
 const icons = { monitor: LuActivity, gateway: LuRoute, delivery: LuBox,
-  http_control: LuShieldCheck, sqlite: LuDatabase, db_control: LuDatabase };
+  http_control: LuShieldCheck, sqlite: LuDatabase, db_control: LuDatabase, k8s_orders: LuBoxes };
 
 export default function Topology({ state, sample = state.sample, replay = false, focusService = "", compact = false }: {
   state: State; sample?: Sample; replay?: boolean; focusService?: string; compact?: boolean;

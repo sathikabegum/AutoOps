@@ -18,7 +18,7 @@ CRITICALITY = {
     "http_control": "low",       # independent controls
     "db_control": "low",
     "monitor": "low",
-    "k8s-orders": "critical",    # Kubernetes orders deployment (Phase 5)
+    "k8s_orders": "critical",    # orders deployment on the kind cluster
 }
 BASE_PRIORITY = {"critical": 1, "high": 2, "medium": 3, "low": 4}
 DEADLINE_SECONDS = {0: 5 * 60, 1: 15 * 60, 2: 60 * 60, 3: 4 * 60 * 60, 4: None}

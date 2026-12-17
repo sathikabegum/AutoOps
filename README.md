@@ -52,6 +52,22 @@ export GROQ_MODEL=openai/gpt-oss-120b
 NEXUS_MODEL_RUNNER="$PWD/autoops_ai/nexus/groq_runner.py" ./autoops_ai/nexus.sh
 ```
 
+### Kubernetes faults on the local kind cluster
+
+Optional. With `NEXUS_KUBERNETES=1`, every lab copy (live and each sandbox branch) also gets its own namespace on the kind cluster with an `orders` nginx deployment and service, and four more faults appear in Chaos Laboratory: **Bad image tag (ImagePullBackOff)**, **Crashing release (CrashLoopBackOff)**, **Memory limit too low (OOMKilled)** and **Deployment scaled to zero**. The agents diagnose them from pod states, OpsForge accepts three new capabilities (roll back release, restore memory limit, restore replicas) with integer from/to/undo values, candidate fixes run in sandbox namespaces that are deleted afterwards, and verification requires Ready pods plus a real HTTP response through the service.
+
+Safety lock: every kubectl call is pinned to `~/.kube/autoops-kind.yaml` and the `kind-autoops` context, and Nexus refuses to start unless that context's API server is on this machine. Other clusters in your normal kubeconfig are never used.
+
+```sh
+# once
+kind create cluster --name autoops --kubeconfig "$HOME/.kube/autoops-kind.yaml"
+docker pull nginx:1.27 && kind load docker-image nginx:1.27 --name autoops
+# each time
+NEXUS_KUBERNETES=1 NEXUS_PYTHON=python3.12 ./autoops_ai/nexus.sh
+```
+
+A sandbox comparison waits for real pods, so it takes about a minute with *Rules first* and a few minutes with *Compare all planners*. The automated tests use `fake_kubectl.py`, a test double that never contacts a cluster.
+
 ### Metrics and Grafana
 
 The API serves Prometheus metrics at `http://127.0.0.1:8747/metrics`: live service checks, the open incident and its SLA priority, recoveries, recovery time, OpsForge rejection reasons, planner outcomes, LLM tokens and trust scores. A ready-made Grafana dashboard reads them.
@@ -63,7 +79,7 @@ brew install prometheus grafana       # once
 
 Open **http://127.0.0.1:3100** for the AutoOps Nexus dashboard (Prometheus is on `127.0.0.1:9091`). Both listen on loopback only, keep their data in `autoops_ai/observability/.state`, and are not installed as background services.
 
-Tests: `python3 -B -m unittest autoops_ai.nexus.test_nexus autoops_ai.nexus.test_agents autoops_ai.nexus.test_metrics`
+Tests: `python3 -B -m unittest autoops_ai.nexus.test_nexus autoops_ai.nexus.test_agents autoops_ai.nexus.test_metrics autoops_ai.nexus.test_k8s`
 
 ## Screenshots
 

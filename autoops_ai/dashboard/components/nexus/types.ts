@@ -4,6 +4,7 @@ export type Sample = {
   services: Record<string, Health>;
   sqlite: { primary_ok: boolean; error: string | null; primary_sentinel_ok: boolean; control_ok: boolean };
   http: { direct_status: number; gateway_status: number; control_status: number; delivery_ok: boolean; gateway_ok: boolean; control_ok: boolean };
+  kubernetes?: { ok: boolean; category: string | null; reasons: string[]; desired: number; ready: number; http_status: number };
 };
 export type EventRow = {
   sequence: number; kind: string; at: number; hash: string; previous: string | null;

@@ -3,11 +3,13 @@ import argparse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import time
 from urllib.parse import parse_qs, urlsplit
 
 from .journal import canonical
+from .k8s_fixture import register_kubernetes
 from .metrics import CONTENT_TYPE, render
 from .runtime import LabError, Runtime, require
 
@@ -155,6 +157,9 @@ def main():
     parser.add_argument("--model-runner", type=Path)
     args = parser.parse_args()
     args.journal.parent.mkdir(parents=True, exist_ok=True)
+    if os.environ.get("NEXUS_KUBERNETES") == "1":
+        register_kubernetes()
+        print("Kubernetes lab enabled (kind-autoops only)", flush=True)
     origins = {f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (args.port, args.ui_port)}
     runtime = Runtime(args.journal, str(args.model_runner.resolve()) if args.model_runner else None)
     try:

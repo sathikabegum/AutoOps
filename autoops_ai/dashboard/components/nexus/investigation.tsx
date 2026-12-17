@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { LuActivity, LuArrowRight, LuCircleCheck, LuDatabase, LuEye, LuFlaskConical, LuHistory, LuNetwork, LuChevronDown,
+import { LuActivity, LuArrowRight, LuBoxes, LuCircleCheck, LuDatabase, LuEye, LuFlaskConical, LuHistory, LuNetwork, LuChevronDown,
   LuListChecks, LuPlay, LuRadio, LuRotateCcw, LuScanLine, LuShuffle, LuSquare, LuWorkflow } from "react-icons/lu";
 import { Heading } from "./Nexus";
 import { Badge, Empty, Events, formatTime, JsonView, ms, NextAction, Oracle, PanelTitle, pretty, Status } from "./ui";
@@ -23,7 +23,13 @@ const scenarioNotes: Record<string, [string, string]> = {
   listener_route: ["Stops the listener and breaks the gateway route.", "Restoring only one dependency leaves the routed probe unhealthy."],
   ambiguous: ["Masks the binding needed to identify the lock holder.", "A write failure can be observed without a safe repair."],
   stale_alert: ["Replays an old alert against a healthy fixture.", "Current functional checks pass."],
+  bad_image: ["Rolls the orders deployment to an image tag that does not exist.", "Pods sit in ErrImagePull / ImagePullBackOff and the service stops answering."],
+  crashloop: ["Rolls the orders deployment to a release that exits on start.", "Pods restart repeatedly in CrashLoopBackOff."],
+  oom: ["Lowers the orders memory limit below what the app needs.", "Containers are OOMKilled (exit 137) and keep restarting."],
+  scaled_zero: ["Scales the orders deployment to zero replicas.", "No pods run, so the service has no endpoints."],
 };
+const targetName = (target: string) => target === "sqlite" ? "SQLite" : target === "http" ? "Loopback HTTP"
+  : target === "kubernetes" ? "Kubernetes (kind)" : "Alert inspection";
 
 export function Chaos({ state, command, locked, go, initialScenario = "" }: BaseProps & { initialScenario?: string }) {
   const initial = state.scenarios.find(row => row.id === initialScenario);
@@ -67,18 +73,20 @@ export function Chaos({ state, command, locked, go, initialScenario = "" }: Base
         <div className="nx-panel-body nx-form-stack">
           <fieldset><legend>Fault complexity</legend><div className="nx-segment">
             <button aria-pressed={!compound} onClick={() => setCompound(false)}>Single fault</button>
-            <button aria-pressed={compound} onClick={() => { setCompound(true); if (segment === "alert") setSegment("any"); }}>Compound fault</button>
+            <button aria-pressed={compound} onClick={() => { setCompound(true); if (segment === "alert" || segment === "kubernetes") setSegment("any"); }}>Compound fault</button>
           </div></fieldset>
           <label className="nx-field">Target workload<select value={segment} onChange={event => setSegment(event.target.value)}>
             <option value="any">All owned workloads</option><option value="sqlite">SQLite orders database</option>
-            <option value="http">Loopback HTTP services</option><option value="alert" disabled={compound}>Alert inspection</option></select></label>
+            <option value="http">Loopback HTTP services</option>
+            {state.scenarios.some(row => row.target === "kubernetes") && <option value="kubernetes" disabled={compound}>Kubernetes orders app (kind)</option>}
+            <option value="alert" disabled={compound}>Alert inspection</option></select></label>
           <fieldset>
             <legend>Fault scenario</legend>
             {options.length ? <div className="nx-scenario-list">{options.map(row =>
               <label className="nx-scenario" key={row.id}>
                 <input type="radio" name="nexus-scenario" value={row.id} checked={fault === row.id} onChange={() => setSelected(row.id)} />
-                <span className="nx-scenario-mark">{row.target === "sqlite" ? <LuDatabase /> : row.target === "http" ? <LuNetwork /> : <LuRadio />}</span>
-                <span><strong>{row.title}</strong><small>{row.target === "sqlite" ? "SQLite" : row.target === "http" ? "Loopback HTTP" : "Alert inspection"} · {row.compound || row.id === "ambiguous" ? "Advanced" : "Introductory"}</small></span>
+                <span className="nx-scenario-mark">{row.target === "sqlite" ? <LuDatabase /> : row.target === "http" ? <LuNetwork /> : row.target === "kubernetes" ? <LuBoxes /> : <LuRadio />}</span>
+                <span><strong>{row.title}</strong><small>{targetName(row.target)} · {row.compound || row.id === "ambiguous" ? "Advanced" : "Introductory"}</small></span>
               </label>)}</div> : <div className="nx-quiet">No scenarios match this workload.</div>}
           </fieldset>
           {chosen && <div className="nx-scenario-preview">

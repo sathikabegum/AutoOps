@@ -14,6 +14,18 @@ FRESH_SECONDS = 900
 VERIFY = ["SQLite transaction and primary sentinel", "SQLite independent control",
           "Direct HTTP response body and gateway delivery", "HTTP independent control"]
 ACTION_ORDER = tuple(CATALOGUE)
+# Kubernetes pod categories and the capability that addresses each (only used when Kubernetes is enabled).
+K8S_VISIBLE = {"image_pull": "rollback_release", "crash": "rollback_release", "oom": "restore_memory_limit",
+               "zero": "restore_replicas"}
+
+
+def order():
+    """Capabilities in catalogue order. Read at call time, so optional segments can be registered later."""
+    return tuple(CATALOGUE)
+
+
+def segment(name):
+    return tuple(action for action in order() if CATALOGUE[action][2] == name)
 
 
 @dataclass(frozen=True)
@@ -31,8 +43,9 @@ class Step:
 def diagnostic(evidence):
     sample = evidence[0]["data"]
     sql, http = sample["sqlite"], sample["http"]
-    sql_actions = ACTION_ORDER[:4]
-    http_actions = ACTION_ORDER[4:]
+    kube = sample.get("kubernetes")
+    sql_actions = segment("sqlite")
+    http_actions = segment("http")
     if not sql["primary_ok"]:
         visible = {
             "SQLITE_READONLY": "enable_writes", "SQLITE_BUSY": "release_maintenance_lock",
@@ -42,6 +55,9 @@ def diagnostic(evidence):
     elif not http["gateway_ok"] or not http["delivery_ok"]:
         visible = "restart_listener" if not http["delivery_ok"] else "restore_gateway_route"
         actions = http_actions
+    elif kube is not None and not kube["ok"]:
+        visible = K8S_VISIBLE.get(kube["category"])
+        actions = segment("kubernetes")
     else:
         visible, actions = None, ()
     observations = {row["probe"]: row for row in evidence[1:] if row["data"] is not None}
@@ -71,7 +87,7 @@ def diagnostic(evidence):
                                freshness_seconds=FRESH_SECONDS))
     probes.sort(key=lambda row: (-row["split"] / row["cost"], -row["binding"], row["cost"], row["id"]))
     confirmed = set.intersection(*possible) if possible else set()
-    proposal = [action for action in ACTION_ORDER if action in confirmed]
+    proposal = [action for action in order() if action in confirmed]
     safe = (len(possible) == 1 and bool(confirmed) and all(action in observations for action in confirmed)
             and sql["control_ok"] and sql["primary_sentinel_ok"] and http["control_ok"])
     return {"hypotheses": hypotheses, "probes": probes, "count": len(possible),
@@ -97,7 +113,7 @@ def candidate(evidence):
 def reference(evidence):
     investigation = diagnostic(evidence)
     active = {row["probe"] for row in evidence[1:] if row["data"] and row["data"]["observed"] != row["data"]["baseline"]}
-    needed = [name for name in ACTION_ORDER if name in active] if investigation["safe"] else []
+    needed = [name for name in order() if name in active] if investigation["safe"] else []
     return {"steps": [make_step(action, evidence, needed) for action in needed]}
 
 

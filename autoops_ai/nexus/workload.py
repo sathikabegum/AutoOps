@@ -8,6 +8,7 @@ from uuid import uuid4
 from .http_fixture import CONTROL, TARGET, Listener, probe
 from .sqlite_fixture import CONTRACT, Workload
 from .journal import digest
+from . import k8s_fixture
 
 FAULTS = {
     "read_only": ("SQLite writer is read-only", "sqlite", ("enable_writes",)),
@@ -63,10 +64,13 @@ class Twin:
         def fixture(body):
             return self.listener(lambda path: (200, body) if path == self.route_prefix + "/health" else (404, b"missing"))
 
+        self.k8s = None
         try:
             self.target = fixture(TARGET)
             self.control = fixture(CONTROL)
             self.gateway = self.listener(self.forward)
+            if k8s_fixture.registered():
+                self.k8s = k8s_fixture.K8sWorkload()
         except BaseException:
             self.close()
             raise
@@ -96,28 +100,35 @@ class Twin:
         return 404, b"unknown route"
 
     def close(self):
+        if self.k8s:
+            self.k8s.close()
         for listener in reversed(self.listeners):
             listener.stop()
         self.db.close()
         self.directory.cleanup()
 
     def values(self):
-        return self.db.values() | {
+        values = self.db.values() | {
             "restart_listener": int(self.target.server is None),
             "restore_gateway_route": int(self.route != "/health"),
         }
+        return values | self.k8s.values() if self.k8s else values
 
     def baseline(self):
-        return self.db.expected_baselines() | {"restart_listener": 0, "restore_gateway_route": 0}
+        baseline = self.db.expected_baselines() | {"restart_listener": 0, "restore_gateway_route": 0}
+        return baseline | self.k8s.baseline() if self.k8s else baseline
 
     def fingerprint(self):
         primary = self.db.writer.execute("SELECT id, hex(payload) FROM records ORDER BY id").fetchall()
         control = self.db.control.execute("SELECT value FROM pins ORDER BY value").fetchall()
         http_control = probe(self.control.port, self.route_prefix + "/health", .18)
         http_target = probe(self.target.port, self.route_prefix + "/health", .18)
-        return digest({"schema": self.db.guard(), "states": self.values(), "primary": primary, "control": control,
-                       "http": [(code, body.hex()) for code, body in (http_target, http_control)],
-                       "route": self.route, "masked_lock": self.mask_lock})
+        state = {"schema": self.db.guard(), "states": self.values(), "primary": primary, "control": control,
+                 "http": [(code, body.hex()) for code, body in (http_target, http_control)],
+                 "route": self.route, "masked_lock": self.mask_lock}
+        if self.k8s:
+            state["kubernetes"] = self.k8s.fingerprint()
+        return digest(state)
 
     def set(self, action, value):
         if action in CONTRACT:
@@ -126,12 +137,20 @@ class Twin:
             (self.target.stop if value else self.target.start)()
         elif action == "restore_gateway_route":
             self.route = "/unmapped" if value else "/health"
+        elif self.k8s and action in k8s_fixture.K8S_CATALOGUE:
+            self.k8s.set(action, value)
         else:
             raise ValueError("Unknown owned capability")
         self.generation += 1
 
     def inject(self, name):
         self.mask_lock = name == "ambiguous"
+        if name in k8s_fixture.K8S_FAULTS:
+            if not self.k8s:
+                raise ValueError("Kubernetes is not enabled for this lab")
+            self.k8s.inject(name)
+            self.generation += 1
+            return
         actions = FAULTS[name][2]
         for action in ("restore_page_cap", "remove_fixture_guard", "release_maintenance_lock",
                        "enable_writes", "restore_gateway_route", "restart_listener"):
@@ -159,13 +178,16 @@ class Twin:
         read_gateway = measured("gateway", lambda: probe(self.gateway.port, "/orders", .3), lambda x: x == (200, TARGET))
         read_control = measured("http_control", lambda: probe(self.gateway.port, "/control", .3), lambda x: x == (200, CONTROL))
         results["monitor"] = {"ok": True, "ms": None}
-        return {
+        sample = {
             "at": time.time(), "services": results,
             "sqlite": database,
             "http": {"direct_status": read_target[0], "gateway_status": read_gateway[0], "control_status": read_control[0],
                      "delivery_ok": results["delivery"]["ok"], "gateway_ok": results["gateway"]["ok"],
                      "control_ok": results["http_control"]["ok"]},
         }
+        if self.k8s:
+            sample["kubernetes"] = measured(k8s_fixture.SERVICE_ID, self.k8s.sample, lambda x: x["ok"])
+        return sample
 
     @staticmethod
     def verified(sample):

@@ -85,15 +85,17 @@ export function Sparkline({ values, tone = "cyan", fill = false }: { values: num
   </svg>;
 }
 
-export function functionalChecks(sample: Sample) {
-  return [
+export function functionalChecks(sample: Sample): (readonly [string, boolean])[] {
+  const checks: (readonly [string, boolean])[] = [
     ["SQLite write and read", sample.sqlite.primary_ok],
     ["Primary data sentinel", sample.sqlite.primary_sentinel_ok],
     ["Independent DB control", sample.sqlite.control_ok],
     ["Direct HTTP content", sample.http.delivery_ok],
     ["Routed HTTP content", sample.http.gateway_ok],
     ["Independent HTTP control", sample.http.control_ok],
-  ] as const;
+  ];
+  if (sample.kubernetes) checks.push(["Kubernetes pods ready and serving", sample.kubernetes.ok]);
+  return checks;
 }
 
 export function Oracle({ sample }: { sample?: Sample | null }) {

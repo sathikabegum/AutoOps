@@ -10,6 +10,7 @@ import time
 from uuid import uuid4
 
 from .agents.coordinator import Coordinator
+from .k8s_fixture import K8S_CATALOGUE, REPAIR_SECONDS
 from .journal import Journal, canonical, digest, verify_events
 from .opsforge import (CAPABILITIES, FRESH_SECONDS, POLICY, SCOPE, candidate, compile_plan, diagnostic,
                        make_step, reference)
@@ -46,13 +47,15 @@ def twin():
 
 def repair(workload, plan, stopped, notify):
     start = time.monotonic()
+    # Kubernetes steps wait for pods to roll out, so they get a longer limit than the in-process fixtures.
+    limit = REPAIR_SECONDS if any(step["action"] in K8S_CATALOGUE for step in plan["steps"]) else STOP_SECONDS
     applied = []
     rollback = "ready"
     final = None
     failure = None
     try:
         for step in plan["steps"]:
-            require(not stopped.is_set() and time.monotonic() - start < STOP_SECONDS, "Execution stopped or timed out.")
+            require(not stopped.is_set() and time.monotonic() - start < limit, "Execution stopped or timed out.")
             action = step["action"]
             require(workload.values()[action] == step["expected"], "A runtime precondition changed.")
             workload.set(action, step["desired"])
@@ -62,10 +65,10 @@ def repair(workload, plan, stopped, notify):
             require(interim["sqlite"]["control_ok"] and interim["sqlite"]["primary_sentinel_ok"]
                     and interim["http"]["control_ok"], "A sentinel or independent control failed during repair.")
         final = workload.sample()
-        require(not stopped.is_set() and time.monotonic() - start < STOP_SECONDS, "Execution stopped or timed out.")
+        require(not stopped.is_set() and time.monotonic() - start < limit, "Execution stopped or timed out.")
         require(workload.verified(final), "Functional verification failed.")
         require(workload.verified(workload.sample()), "The repeat functional verification failed.")
-        require(not stopped.is_set() and time.monotonic() - start < STOP_SECONDS, "Execution stopped or timed out.")
+        require(not stopped.is_set() and time.monotonic() - start < limit, "Execution stopped or timed out.")
         notify("oracle", final)
     except Exception as err:
         failure = str(err)
@@ -283,7 +286,13 @@ class Runtime:
         incident["severity"] = "high" if live_anomaly else "info"
         self.stage("detect", "done", "Functional failure observed." if live_anomaly else "Live checks passed despite the stale alert.",
                    start, tools=["Compare functional checks to healthy baseline"])
-        self.capture("functional", sample, f"Observed {sample['sqlite']['error'] or 'SQLite success'}, gateway HTTP {sample['http']['gateway_status']}")
+        summary = f"Observed {sample['sqlite']['error'] or 'SQLite success'}, gateway HTTP {sample['http']['gateway_status']}"
+        kube = sample.get("kubernetes")
+        if kube:
+            summary += (", Kubernetes healthy" if kube["ok"] else
+                        f", Kubernetes {', '.join(kube['reasons']) or kube['category'] or 'not ready'} "
+                        f"({kube['ready']}/{kube['desired']} ready)")
+        self.capture("functional", sample, summary)
         self.event("anomaly", "Functional regression observed" if live_anomaly else "Stale alert contradicted by live functional checks")
         self.update_diagnosis()
 
